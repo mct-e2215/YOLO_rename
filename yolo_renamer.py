@@ -516,8 +516,15 @@ class ReviewWindow:
         self.plan = plan
         self.window = tk.Toplevel(app.root)
         self.window.title("実行前の確認")
-        self.window.geometry("1120x850")
-        self.window.minsize(900, 700)
+        screen_width = self.window.winfo_screenwidth()
+        screen_height = self.window.winfo_screenheight()
+        initial_width = min(1120, max(640, screen_width - 80))
+        initial_height = min(850, max(480, screen_height - 120))
+        self.window.resizable(width=True, height=True)
+        self.window.minsize(min(760, initial_width), min(520, initial_height))
+        x = max(0, (screen_width - initial_width) // 2)
+        y = max(0, (screen_height - initial_height) // 2)
+        self.window.geometry(f"{initial_width}x{initial_height}+{x}+{y}")
         self.page_number = 0
         self.preview_images: list[ImageTk.PhotoImage] = []
         self._build()
