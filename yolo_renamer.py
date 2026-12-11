@@ -1,0 +1,796 @@
+"""YOLO画像・ラベルの安全な一括リネームGUI (Windows / Tkinter)."""
+
+from __future__ import annotations
+
+import math
+import os
+import queue
+import random
+import re
+import shutil
+import threading
+import tkinter as tk
+from dataclasses import dataclass, field
+from pathlib import Path
+from tkinter import filedialog, messagebox, ttk
+from typing import Callable, Iterable
+
+from PIL import Image, ImageDraw, ImageFont, ImageTk
+
+
+IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".bmp", ".webp"}
+PREVIEW_SIZE = (480, 300)
+TABLE_PAGE_SIZE = 100
+ISSUE_PAGE_SIZE = 100
+
+
+@dataclass(frozen=True)
+class LabelBox:
+    class_id: int
+    x_center: float
+    y_center: float
+    width: float
+    height: float
+
+
+@dataclass(frozen=True)
+class FileIssue:
+    files: tuple[Path, ...]
+    reason: str
+
+
+@dataclass(frozen=True)
+class PairPlan:
+    image: Path
+    label: Path
+    new_stem: str
+    boxes: tuple[LabelBox, ...]
+
+
+@dataclass
+class ProcessingPlan:
+    image_dir: Path
+    label_dir: Path
+    output_dir: Path
+    prefix: str
+    start_number: int
+    digits: int
+    pairs: list[PairPlan] = field(default_factory=list)
+    issues: list[FileIssue] = field(default_factory=list)
+    source_file_count: int = 0
+    output_block_reason: str = ""
+
+    @property
+    def warning_file_count(self) -> int:
+        return len({path for issue in self.issues for path in issue.files})
+
+    @property
+    def skipped_file_count(self) -> int:
+        return self.warning_file_count
+
+
+@dataclass
+class CopyResult:
+    image_count: int = 0
+    label_count: int = 0
+    warning_count: int = 0
+    skipped_count: int = 0
+    error_count: int = 0
+    issues: list[FileIssue] = field(default_factory=list)
+
+
+def _sorted_files(folder: Path, predicate: Callable[[Path], bool]) -> list[Path]:
+    try:
+        return sorted(
+            (entry for entry in folder.iterdir() if entry.is_file() and predicate(entry)),
+            key=lambda path: (path.name.casefold(), path.name),
+        )
+    except OSError as exc:
+        raise ValueError(f"フォルダを読み込めません: {folder}\n{exc}") from exc
+
+
+def _parse_yolo_label(path: Path) -> tuple[LabelBox, ...]:
+    """Read and validate standard five-column normalized YOLO boxes."""
+    try:
+        content = path.read_text(encoding="utf-8-sig")
+    except UnicodeDecodeError as exc:
+        raise ValueError("UTF-8形式で読み取れません") from exc
+    except OSError as exc:
+        raise ValueError(f"ラベルを読み込めません: {exc}") from exc
+
+    boxes: list[LabelBox] = []
+    for line_number, raw_line in enumerate(content.splitlines(), start=1):
+        line = raw_line.strip()
+        if not line:
+            continue
+        fields = line.split()
+        if len(fields) != 5:
+            raise ValueError(f"{line_number}行目: 5項目の物体検出形式ではありません")
+        if not re.fullmatch(r"\+?\d+", fields[0]):
+            raise ValueError(f"{line_number}行目: class_idは0以上の整数にしてください")
+        try:
+            class_id = int(fields[0], 10)
+        except ValueError as exc:
+            raise ValueError(f"{line_number}行目: class_idは0以上の整数にしてください") from exc
+        if class_id < 0:
+            raise ValueError(f"{line_number}行目: class_idは0以上の整数にしてください")
+        try:
+            x_center, y_center, width, height = (float(value) for value in fields[1:])
+        except ValueError as exc:
+            raise ValueError(f"{line_number}行目: 座標と幅・高さは数値にしてください") from exc
+        if not all(math.isfinite(value) for value in (x_center, y_center, width, height)):
+            raise ValueError(f"{line_number}行目: 数値にNaNまたは無限大は使えません")
+        if not (0.0 <= x_center <= 1.0 and 0.0 <= y_center <= 1.0):
+            raise ValueError(f"{line_number}行目: 中心座標は0から1の範囲にしてください")
+        if not (0.0 < width <= 1.0 and 0.0 < height <= 1.0):
+            raise ValueError(f"{line_number}行目: 幅・高さは0より大きく1以下にしてください")
+        tolerance = 1e-9
+        if (x_center - width / 2 < -tolerance or x_center + width / 2 > 1 + tolerance
+                or y_center - height / 2 < -tolerance or y_center + height / 2 > 1 + tolerance):
+            raise ValueError(f"{line_number}行目: バウンディングボックスが画像の範囲外です")
+        boxes.append(LabelBox(class_id, x_center, y_center, width, height))
+    return tuple(boxes)
+
+
+def _check_image(path: Path) -> None:
+    try:
+        with Image.open(path) as image:
+            image.verify()
+    except Exception as exc:
+        raise ValueError(f"画像を読み込めません: {exc}") from exc
+
+
+def _validate_prefix(prefix: str) -> str:
+    prefix = prefix.strip()
+    if not prefix:
+        raise ValueError("接頭部分を入力してください。")
+    invalid = '<>:/\\|?*"'
+    if any(character in invalid or ord(character) < 32 for character in prefix):
+        raise ValueError('接頭部分には \\ / : * ? " < > | を使えません。')
+    if prefix.endswith((".", " ")):
+        raise ValueError("接頭部分の末尾にピリオドや空白は使えません。")
+    return prefix
+
+
+def _is_within(child: Path, parent: Path) -> bool:
+    try:
+        child.relative_to(parent)
+        return True
+    except ValueError:
+        return False
+
+
+def _scan_output_names(image_output: Path, label_output: Path, prefix: str) -> tuple[set[str], int]:
+    """Return used basenames and the highest existing sequence for this prefix."""
+    occupied_stems: set[str] = set()
+    highest_number = -1
+    numbered_stem = re.compile(rf"{re.escape(prefix)}_(\d+)", re.IGNORECASE)
+    for folder in (image_output, label_output):
+        if not folder.exists():
+            continue
+        if not folder.is_dir():
+            raise NotADirectoryError(f"フォルダではありません: {folder}")
+        try:
+            entries = list(folder.iterdir())
+        except OSError as exc:
+            raise OSError(f"既存の出力先を確認できません: {folder}\n{exc}") from exc
+        for entry in entries:
+            stem = entry.stem
+            occupied_stems.add(stem.casefold())
+            match = numbered_stem.fullmatch(stem)
+            if match:
+                try:
+                    highest_number = max(highest_number, int(match.group(1)))
+                except ValueError:
+                    # Extremely long numeric filenames still occupy their basename.
+                    continue
+    return occupied_stems, highest_number
+
+
+def build_plan(
+    image_dir: Path,
+    label_dir: Path,
+    output_dir: Path,
+    prefix: str,
+    start_number: int,
+    digits: int,
+) -> ProcessingPlan:
+    """Scan inputs, pair by basename and validate labels before showing review."""
+    image_dir = image_dir.expanduser().resolve()
+    label_dir = label_dir.expanduser().resolve()
+    output_dir = output_dir.expanduser().resolve()
+    if not image_dir.is_dir():
+        raise ValueError(f"画像フォルダが見つかりません:\n{image_dir}")
+    if not label_dir.is_dir():
+        raise ValueError(f"ラベルフォルダが見つかりません:\n{label_dir}")
+    prefix = _validate_prefix(prefix)
+    if start_number < 0:
+        raise ValueError("開始番号は0以上にしてください。")
+    if not (1 <= digits <= 12):
+        raise ValueError("桁数は1から12の範囲にしてください。")
+    if _is_within(output_dir, image_dir) or _is_within(output_dir, label_dir):
+        raise ValueError("出力先を画像フォルダまたはラベルフォルダの中に指定できません。")
+    for output_subdir in (output_dir / "images", output_dir / "labels"):
+        resolved_output_subdir = output_subdir.resolve()
+        for source_dir in (image_dir, label_dir):
+            if _is_within(resolved_output_subdir, source_dir) or _is_within(source_dir, resolved_output_subdir):
+                raise ValueError("出力先のimages/labelsフォルダが入力フォルダと重なっています。別の出力先を指定してください。")
+
+    plan = ProcessingPlan(image_dir, label_dir, output_dir, prefix, start_number, digits)
+    images = _sorted_files(image_dir, lambda path: path.suffix.casefold() in IMAGE_EXTENSIONS)
+    labels = _sorted_files(label_dir, lambda path: path.suffix.casefold() == ".txt")
+    plan.source_file_count = len(images) + len(labels)
+
+    image_groups: dict[str, list[Path]] = {}
+    label_groups: dict[str, list[Path]] = {}
+    for path in images:
+        image_groups.setdefault(path.stem.casefold(), []).append(path)
+    for path in labels:
+        label_groups.setdefault(path.stem.casefold(), []).append(path)
+
+    consumed_label_keys: set[str] = set()
+    accepted: list[tuple[Path, Path, tuple[LabelBox, ...]]] = []
+    for key, group in image_groups.items():
+        image_label_group = label_groups.get(key, [])
+        if len(group) > 1:
+            affected = tuple(group + image_label_group)
+            plan.issues.append(FileIssue(affected, "同じbasenameの画像が複数あります。対応を特定できないため出力しません。"))
+            if image_label_group:
+                consumed_label_keys.add(key)
+            continue
+        image = group[0]
+        if not image_label_group:
+            plan.issues.append(FileIssue((image,), "対応するラベルファイルがありません。"))
+            continue
+        if len(image_label_group) > 1:
+            plan.issues.append(FileIssue(tuple([image] + image_label_group), "同じbasenameのラベルが複数あります。対応を特定できないため出力しません。"))
+            consumed_label_keys.add(key)
+            continue
+        label = image_label_group[0]
+        consumed_label_keys.add(key)
+        try:
+            _check_image(image)
+            boxes = _parse_yolo_label(label)
+        except ValueError as exc:
+            plan.issues.append(FileIssue((image, label), str(exc)))
+            continue
+        accepted.append((image, label, boxes))
+
+    for key, group in label_groups.items():
+        if key in consumed_label_keys:
+            continue
+        plan.issues.append(FileIssue(tuple(group), "対応する画像ファイルがありません。"))
+
+    image_output = output_dir / "images"
+    label_output = output_dir / "labels"
+    try:
+        occupied_stems, highest_number = _scan_output_names(image_output, label_output, prefix)
+    except OSError as exc:
+        plan.output_block_reason = str(exc)
+        occupied_stems, highest_number = set(), start_number - 1
+
+    next_number = max(start_number, highest_number + 1)
+    for image, label, boxes in accepted:
+        new_stem = f"{prefix}_{next_number:0{digits}d}"
+        while new_stem.casefold() in occupied_stems:
+            next_number += 1
+            new_stem = f"{prefix}_{next_number:0{digits}d}"
+        plan.pairs.append(PairPlan(image, label, new_stem, boxes))
+        occupied_stems.add(new_stem.casefold())
+        next_number += 1
+    return plan
+
+
+def _copy_exclusive(source: Path, destination: Path) -> None:
+    """Copy bytes without replacing any existing destination file."""
+    created = False
+    try:
+        with source.open("rb") as source_file:
+            with destination.open("xb") as destination_file:
+                created = True
+                shutil.copyfileobj(source_file, destination_file, length=1024 * 1024)
+    except Exception:
+        if created:
+            try:
+                destination.unlink()
+            except OSError:
+                pass
+        raise
+
+
+def execute_plan(plan: ProcessingPlan, progress: Callable[[int, int, str], None]) -> CopyResult:
+    result = CopyResult(issues=list(plan.issues))
+    result.warning_count = len(plan.issues)
+    result.skipped_count = plan.skipped_file_count
+    if plan.output_block_reason:
+        raise FileExistsError(plan.output_block_reason)
+
+    image_output = plan.output_dir / "images"
+    label_output = plan.output_dir / "labels"
+    created_dirs: list[Path] = []
+    try:
+        plan.output_dir.mkdir(parents=True, exist_ok=True)
+        for folder in (image_output, label_output):
+            try:
+                folder.mkdir(exist_ok=False)
+                created_dirs.append(folder)
+            except FileExistsError:
+                if not folder.is_dir():
+                    raise NotADirectoryError(f"フォルダではありません: {folder}")
+        occupied_stems, _ = _scan_output_names(image_output, label_output, plan.prefix)
+        planned_stems = {pair.new_stem.casefold() for pair in plan.pairs}
+        raced_names = planned_stems & occupied_stems
+        if raced_names:
+            names = "、".join(sorted(raced_names))
+            raise FileExistsError(f"確認後に同名の出力が追加されました。もう一度確認してください: {names}")
+    except Exception:
+        for folder in reversed(created_dirs):
+            try:
+                folder.rmdir()
+            except OSError:
+                pass
+        raise
+
+    total = len(plan.pairs)
+    for index, pair in enumerate(plan.pairs, start=1):
+        image_destination = image_output / f"{pair.new_stem}{pair.image.suffix}"
+        label_destination = label_output / f"{pair.new_stem}.txt"
+        created: list[Path] = []
+        try:
+            _copy_exclusive(pair.image, image_destination)
+            created.append(image_destination)
+            _copy_exclusive(pair.label, label_destination)
+            created.append(label_destination)
+            result.image_count += 1
+            result.label_count += 1
+        except Exception as exc:
+            for path in created:
+                try:
+                    path.unlink()
+                except OSError:
+                    pass
+            result.error_count += 1
+            result.skipped_count += 2
+            reason = f"コピーに失敗しました: {exc}"
+            result.issues.append(FileIssue((pair.image, pair.label), reason))
+        progress(index, total, pair.image.name)
+    return result
+
+
+def _render_preview(pair: PairPlan, size: tuple[int, int] = PREVIEW_SIZE) -> Image.Image:
+    """Render overlays into a temporary in-memory image; never save over source."""
+    with Image.open(pair.image) as source:
+        canvas = source.convert("RGB")
+    original_width, original_height = canvas.size
+    canvas.thumbnail(size, Image.Resampling.LANCZOS)
+    draw = ImageDraw.Draw(canvas)
+    scale_x = canvas.width / original_width
+    scale_y = canvas.height / original_height
+    font = ImageFont.load_default()
+    for box in pair.boxes:
+        left = (box.x_center - box.width / 2) * original_width * scale_x
+        right = (box.x_center + box.width / 2) * original_width * scale_x
+        top = (box.y_center - box.height / 2) * original_height * scale_y
+        bottom = (box.y_center + box.height / 2) * original_height * scale_y
+        draw.rectangle((left, top, right, bottom), outline="#ff2d55", width=max(2, round(canvas.width / 320)))
+        label = str(box.class_id)
+        bounds = draw.textbbox((left, top), label, font=font)
+        draw.rectangle((bounds[0] - 2, bounds[1] - 1, bounds[2] + 2, bounds[3] + 1), fill="#ff2d55")
+        draw.text((left, top), label, fill="white", font=font)
+    return canvas
+
+
+class ScrollableFrame(ttk.Frame):
+    def __init__(self, master: tk.Misc, **kwargs: object) -> None:
+        super().__init__(master, **kwargs)
+        self.canvas = tk.Canvas(self, highlightthickness=0, background="#f5f6f8")
+        scrollbar = ttk.Scrollbar(self, orient="vertical", command=self.canvas.yview)
+        self.inner = ttk.Frame(self.canvas)
+        self.inner_window = self.canvas.create_window((0, 0), window=self.inner, anchor="nw")
+        self.canvas.configure(yscrollcommand=scrollbar.set)
+        self.canvas.pack(side="left", fill="both", expand=True)
+        scrollbar.pack(side="right", fill="y")
+        self.inner.bind("<Configure>", lambda _event: self.canvas.configure(scrollregion=self.canvas.bbox("all")))
+        self.canvas.bind("<Configure>", lambda event: self.canvas.itemconfigure(self.inner_window, width=event.width))
+        self.canvas.bind_all("<MouseWheel>", self._on_mousewheel, add="+")
+
+    def _on_mousewheel(self, event: tk.Event) -> None:
+        if self.winfo_exists():
+            self.canvas.yview_scroll(int(-1 * (event.delta / 120)), "units")
+
+
+class YoloRenamerApp:
+    def __init__(self, root: tk.Tk) -> None:
+        self.root = root
+        root.title("YOLOデータセット リネームツール")
+        root.geometry("900x700")
+        root.minsize(760, 600)
+        self.style = ttk.Style(root)
+        try:
+            self.style.theme_use("vista")
+        except tk.TclError:
+            pass
+        self.style.configure("Title.TLabel", font=("Yu Gothic UI", 18, "bold"))
+        self.style.configure("Section.TLabel", font=("Yu Gothic UI", 11, "bold"))
+        self.style.configure("Hint.TLabel", foreground="#586174")
+
+        self.image_dir = tk.StringVar()
+        self.label_dir = tk.StringVar()
+        self.output_dir = tk.StringVar()
+        self.prefix = tk.StringVar(value="dataset")
+        self.start_number = tk.StringVar(value="1")
+        self.digits = tk.StringVar(value="3")
+        self.status = tk.StringVar(value="画像・ラベル・出力先を選択してください。")
+        self.queue: queue.Queue[tuple[str, object]] = queue.Queue()
+        self.busy = False
+        self.current_plan: ProcessingPlan | None = None
+        self._build_main()
+
+    def _build_main(self) -> None:
+        outer = ttk.Frame(self.root, padding=(28, 22))
+        outer.pack(fill="both", expand=True)
+        ttk.Label(outer, text="YOLOデータセット リネームツール", style="Title.TLabel").pack(anchor="w")
+        ttk.Label(outer, text="画像とラベルの組を確認して、新しい名前で安全にコピーします。", style="Hint.TLabel").pack(anchor="w", pady=(4, 20))
+
+        folders = ttk.LabelFrame(outer, text="1. フォルダを選択", padding=14)
+        folders.pack(fill="x", pady=(0, 14))
+        self._folder_row(folders, 0, "画像フォルダ", self.image_dir)
+        self._folder_row(folders, 1, "ラベルフォルダ", self.label_dir)
+        self._folder_row(folders, 2, "出力先フォルダ", self.output_dir)
+
+        naming = ttk.LabelFrame(outer, text="2. 新しいファイル名を設定", padding=14)
+        naming.pack(fill="x", pady=(0, 14))
+        ttk.Label(naming, text="接頭部分").grid(row=0, column=0, sticky="w")
+        ttk.Entry(naming, textvariable=self.prefix, width=26).grid(row=0, column=1, sticky="w", padx=(10, 24))
+        ttk.Label(naming, text="開始番号").grid(row=0, column=2, sticky="w")
+        ttk.Entry(naming, textvariable=self.start_number, width=9).grid(row=0, column=3, sticky="w", padx=(10, 24))
+        ttk.Label(naming, text="桁数").grid(row=0, column=4, sticky="w")
+        ttk.Entry(naming, textvariable=self.digits, width=7).grid(row=0, column=5, sticky="w", padx=(10, 0))
+        ttk.Label(naming, text="出力名の例: dataset_001.jpg と dataset_001.txt", style="Hint.TLabel").grid(row=1, column=1, columnspan=5, sticky="w", padx=10, pady=(8, 0))
+
+        actions = ttk.Frame(outer)
+        actions.pack(fill="x", pady=(6, 0))
+        self.review_button = ttk.Button(actions, text="内容を確認する", command=self.begin_scan)
+        self.review_button.pack(side="right")
+        self.progress = ttk.Progressbar(outer, mode="indeterminate", length=300)
+        self.progress.pack(fill="x", pady=(18, 5))
+        ttk.Label(outer, textvariable=self.status, wraplength=820).pack(anchor="w")
+        ttk.Label(outer, text="元ファイルは変更しません。確認画面で一覧とプレビューを確認してから実行します。", style="Hint.TLabel").pack(anchor="w", pady=(20, 0))
+
+    def _folder_row(self, parent: ttk.LabelFrame, row: int, title: str, variable: tk.StringVar) -> None:
+        ttk.Label(parent, text=title, width=15).grid(row=row, column=0, sticky="w", pady=5)
+        ttk.Entry(parent, textvariable=variable).grid(row=row, column=1, sticky="ew", padx=(8, 10), pady=5)
+        ttk.Button(parent, text="参照…", command=lambda: self._choose_folder(variable)).grid(row=row, column=2, pady=5)
+        parent.columnconfigure(1, weight=1)
+
+    def _choose_folder(self, variable: tk.StringVar) -> None:
+        selected = filedialog.askdirectory(parent=self.root, title="フォルダを選択")
+        if selected:
+            variable.set(selected)
+
+    def begin_scan(self) -> None:
+        if self.busy:
+            return
+        try:
+            image_dir = Path(self.image_dir.get().strip())
+            label_dir = Path(self.label_dir.get().strip())
+            output_dir = Path(self.output_dir.get().strip())
+            if not self.image_dir.get().strip() or not self.label_dir.get().strip() or not self.output_dir.get().strip():
+                raise ValueError("画像フォルダ、ラベルフォルダ、出力先フォルダをすべて指定してください。")
+            prefix = _validate_prefix(self.prefix.get())
+            start_number = int(self.start_number.get().strip())
+            digits = int(self.digits.get().strip())
+            if start_number < 0:
+                raise ValueError("開始番号は0以上にしてください。")
+            if not 1 <= digits <= 12:
+                raise ValueError("桁数は1から12の範囲にしてください。")
+        except (ValueError, OSError) as exc:
+            messagebox.showerror("入力を確認してください", str(exc), parent=self.root)
+            return
+        self._set_busy(True, "ファイルとラベルを確認しています…")
+        def scan() -> None:
+            try:
+                plan = build_plan(image_dir, label_dir, output_dir, prefix, start_number, digits)
+                self.queue.put(("scan_done", plan))
+            except Exception as exc:
+                self.queue.put(("failure", ("スキャンに失敗しました", str(exc))))
+        threading.Thread(target=scan, daemon=True).start()
+        self.root.after(100, self._poll_queue)
+
+    def _set_busy(self, busy: bool, message: str) -> None:
+        self.busy = busy
+        self.review_button.configure(state="disabled" if busy else "normal")
+        self.status.set(message)
+        if busy:
+            self.progress.start(12)
+        else:
+            self.progress.stop()
+
+    def _poll_queue(self) -> None:
+        try:
+            while True:
+                kind, payload = self.queue.get_nowait()
+                if kind == "scan_done":
+                    self._set_busy(False, "確認内容を表示しています。")
+                    self.current_plan = payload  # type: ignore[assignment]
+                    ReviewWindow(self, self.current_plan)
+                elif kind == "progress":
+                    current, total, filename = payload  # type: ignore[misc]
+                    self.status.set(f"コピー中: {current}/{total} ペア — {filename}")
+                elif kind == "copy_done":
+                    self._set_busy(False, "処理が完了しました。")
+                    ResultWindow(self, payload)  # type: ignore[arg-type]
+                elif kind == "failure":
+                    self._set_busy(False, "処理を開始できませんでした。")
+                    title, details = payload  # type: ignore[misc]
+                    messagebox.showerror(title, details, parent=self.root)
+        except queue.Empty:
+            pass
+        if self.busy:
+            self.root.after(100, self._poll_queue)
+
+    def begin_copy(self, plan: ProcessingPlan, review: tk.Toplevel) -> None:
+        if self.busy:
+            return
+        if plan.output_block_reason:
+            messagebox.showerror("出力先を確認してください", plan.output_block_reason, parent=review)
+            return
+        if not plan.pairs:
+            messagebox.showinfo("出力対象がありません", "正常な画像・ラベルのペアがありません。\n警告タブで理由を確認してください。", parent=review)
+            return
+        if not messagebox.askyesno("コピーを実行しますか？", f"{len(plan.pairs)}ペアを出力します。\n元のファイルは変更しません。", parent=review):
+            return
+        review.destroy()
+        self._set_busy(True, "出力フォルダを作成しています…")
+        def copy_work() -> None:
+            try:
+                def send_progress(current: int, total: int, name: str) -> None:
+                    if current <= 10 or current % 25 == 0 or current == total:
+                        self.queue.put(("progress", (current, total, name)))
+                result = execute_plan(plan, send_progress)
+                self.queue.put(("copy_done", result))
+            except Exception as exc:
+                self.queue.put(("failure", ("出力を開始できませんでした", str(exc))))
+        threading.Thread(target=copy_work, daemon=True).start()
+        self.root.after(100, self._poll_queue)
+
+
+class ReviewWindow:
+    def __init__(self, app: YoloRenamerApp, plan: ProcessingPlan) -> None:
+        self.app = app
+        self.plan = plan
+        self.window = tk.Toplevel(app.root)
+        self.window.title("実行前の確認")
+        self.window.geometry("1120x850")
+        self.window.minsize(900, 700)
+        self.page_number = 0
+        self.preview_images: list[ImageTk.PhotoImage] = []
+        self._build()
+
+    def _build(self) -> None:
+        outer = ttk.Frame(self.window, padding=16)
+        outer.pack(fill="both", expand=True)
+        ttk.Label(outer, text="実行前の確認", style="Title.TLabel").pack(anchor="w")
+        details = ttk.Frame(outer)
+        details.pack(fill="x", pady=(8, 10))
+        summary = (
+            f"画像: {self.plan.image_dir}\nラベル: {self.plan.label_dir}\n出力先: {self.plan.output_dir}\n"
+            f"接頭部分: {self.plan.prefix}　開始番号: {self.plan.start_number}　桁数: {self.plan.digits}\n"
+            f"正常なペア: {len(self.plan.pairs)}　警告対象ファイル: {self.plan.warning_file_count}　スキップ: {self.plan.skipped_file_count}"
+        )
+        ttk.Label(details, text=summary, justify="left", wraplength=1050).pack(anchor="w")
+        if self.plan.output_block_reason:
+            ttk.Label(details, text=self.plan.output_block_reason, foreground="#b42318", wraplength=1050).pack(anchor="w", pady=(5, 0))
+
+        notebook = ttk.Notebook(outer)
+        notebook.pack(fill="both", expand=True)
+        self.table_tab = ttk.Frame(notebook, padding=8)
+        self.preview_tab = ttk.Frame(notebook, padding=8)
+        self.issue_tab = ttk.Frame(notebook, padding=8)
+        notebook.add(self.table_tab, text="変更一覧")
+        notebook.add(self.preview_tab, text="矩形プレビュー")
+        notebook.add(self.issue_tab, text=f"警告・スキップ ({len(self.plan.issues)})")
+        self._build_table()
+        self._build_preview()
+        self._build_issues()
+
+        footer = ttk.Frame(outer)
+        footer.pack(fill="x", pady=(12, 0))
+        ttk.Button(footer, text="閉じる", command=self.window.destroy).pack(side="right", padx=(8, 0))
+        self.run_button = ttk.Button(footer, text="確認してコピーを実行", command=lambda: self.app.begin_copy(self.plan, self.window))
+        self.run_button.pack(side="right")
+        if self.plan.output_block_reason or not self.plan.pairs:
+            self.run_button.configure(state="disabled")
+
+    def _build_table(self) -> None:
+        top = ttk.Frame(self.table_tab)
+        top.pack(fill="x", pady=(0, 6))
+        self.table_page_label = ttk.Label(top)
+        self.table_page_label.pack(side="left")
+        ttk.Button(top, text="前へ", command=lambda: self._show_table_page(self.page_number - 1)).pack(side="right", padx=4)
+        ttk.Button(top, text="次へ", command=lambda: self._show_table_page(self.page_number + 1)).pack(side="right")
+        columns = ("kind", "before", "after")
+        self.tree = ttk.Treeview(self.table_tab, columns=columns, show="headings", height=14)
+        self.tree.heading("kind", text="種類")
+        self.tree.heading("before", text="変更前")
+        self.tree.heading("after", text="変更後")
+        self.tree.column("kind", width=90, anchor="center")
+        self.tree.column("before", width=390)
+        self.tree.column("after", width=390)
+        scrollbar = ttk.Scrollbar(self.table_tab, orient="vertical", command=self.tree.yview)
+        self.tree.configure(yscrollcommand=scrollbar.set)
+        self.tree.pack(side="left", fill="both", expand=True)
+        scrollbar.pack(side="right", fill="y")
+        self._show_table_page(0)
+
+    def _show_table_page(self, page: int) -> None:
+        pages = max(1, math.ceil(len(self.plan.pairs) / TABLE_PAGE_SIZE))
+        self.page_number = max(0, min(page, pages - 1))
+        first = self.page_number * TABLE_PAGE_SIZE
+        subset = self.plan.pairs[first:first + TABLE_PAGE_SIZE]
+        for item in self.tree.get_children():
+            self.tree.delete(item)
+        for pair in subset:
+            self.tree.insert("", "end", values=("画像", pair.image.name, f"{pair.new_stem}{pair.image.suffix}"))
+            self.tree.insert("", "end", values=("ラベル", pair.label.name, f"{pair.new_stem}.txt"))
+        self.table_page_label.configure(text=f"{first + 1 if subset else 0}–{first + len(subset)} / {len(self.plan.pairs)} ペア")
+
+    def _build_preview(self) -> None:
+        heading = ttk.Frame(self.preview_tab)
+        heading.pack(fill="x", pady=(0, 8))
+        ttk.Label(heading, text="今回の対象からランダムに最大5枚を選び、ラベル位置を重ねて表示します。", style="Hint.TLabel").pack(side="left")
+        ttk.Button(heading, text="別の画像をランダム表示", command=self._refresh_previews).pack(side="right")
+        self.preview_scroll = ScrollableFrame(self.preview_tab)
+        self.preview_scroll.pack(fill="both", expand=True)
+        self._refresh_previews()
+
+    def _refresh_previews(self) -> None:
+        self.preview_images.clear()
+        for child in self.preview_scroll.inner.winfo_children():
+            child.destroy()
+        samples = random.sample(self.plan.pairs, min(5, len(self.plan.pairs)))
+        if not samples:
+            ttk.Label(self.preview_scroll.inner, text="プレビューできる正常なペアがありません。").pack(anchor="w", padx=12, pady=12)
+            return
+        for index, pair in enumerate(samples, start=1):
+            card = ttk.LabelFrame(self.preview_scroll.inner, text=f"プレビュー {index}", padding=10)
+            card.pack(fill="x", padx=8, pady=6)
+            try:
+                rendered = _render_preview(pair)
+                photo = ImageTk.PhotoImage(rendered, master=self.window)
+                self.preview_images.append(photo)
+                image_label = ttk.Label(card, image=photo, cursor="hand2")
+                image_label.grid(row=0, column=0, rowspan=3, sticky="nw", padx=(0, 12))
+                image_label.bind("<Button-1>", lambda _event, selected=pair: self._open_zoom(selected))
+                classes = ", ".join(str(box.class_id) for box in pair.boxes) if pair.boxes else "物体なし（空ラベル）"
+                ttk.Label(card, text=f"出力画像: {pair.new_stem}{pair.image.suffix}", wraplength=470).grid(row=0, column=1, sticky="nw")
+                ttk.Label(card, text=f"対応ラベル: {pair.new_stem}.txt", wraplength=470).grid(row=1, column=1, sticky="nw", pady=(4, 0))
+                ttk.Label(card, text=f"class_id: {classes}", wraplength=470).grid(row=2, column=1, sticky="nw", pady=(4, 0))
+                card.columnconfigure(1, weight=1)
+            except Exception as exc:
+                ttk.Label(card, text=f"プレビューを作成できません: {pair.image.name}\n{exc}", foreground="#b42318").pack(anchor="w")
+
+    def _open_zoom(self, pair: PairPlan) -> None:
+        zoom = tk.Toplevel(self.window)
+        zoom.title(f"プレビュー — {pair.new_stem}{pair.image.suffix}")
+        zoom.geometry("1000x760")
+        try:
+            rendered = _render_preview(pair, (1400, 1000))
+            photo = ImageTk.PhotoImage(rendered, master=zoom)
+            label = ttk.Label(zoom, image=photo)
+            label.image = photo
+            label.pack(fill="both", expand=True, padx=10, pady=10)
+            ttk.Label(zoom, text=f"{pair.new_stem}{pair.image.suffix}  |  class_id: " + (", ".join(str(box.class_id) for box in pair.boxes) if pair.boxes else "物体なし"), wraplength=950).pack(pady=(0, 10))
+        except Exception as exc:
+            messagebox.showerror("プレビューエラー", str(exc), parent=zoom)
+
+    def _build_issues(self) -> None:
+        top = ttk.Frame(self.issue_tab)
+        top.pack(fill="x", pady=(0, 6))
+        self.issue_page_label = ttk.Label(top)
+        self.issue_page_label.pack(side="left")
+        ttk.Button(top, text="前へ", command=lambda: self._show_issue_page(self.issue_page_number - 1)).pack(side="right", padx=4)
+        ttk.Button(top, text="次へ", command=lambda: self._show_issue_page(self.issue_page_number + 1)).pack(side="right")
+        columns = ("files", "reason")
+        self.issue_tree = ttk.Treeview(self.issue_tab, columns=columns, show="headings", height=15)
+        self.issue_tree.heading("files", text="対象ファイル")
+        self.issue_tree.heading("reason", text="理由")
+        self.issue_tree.column("files", width=440)
+        self.issue_tree.column("reason", width=520)
+        scrollbar = ttk.Scrollbar(self.issue_tab, orient="vertical", command=self.issue_tree.yview)
+        self.issue_tree.configure(yscrollcommand=scrollbar.set)
+        self.issue_tree.pack(side="left", fill="both", expand=True)
+        scrollbar.pack(side="right", fill="y")
+        self.issue_page_number = 0
+        self._show_issue_page(0)
+
+    def _show_issue_page(self, page: int) -> None:
+        pages = max(1, math.ceil(len(self.plan.issues) / ISSUE_PAGE_SIZE))
+        self.issue_page_number = max(0, min(page, pages - 1))
+        first = self.issue_page_number * ISSUE_PAGE_SIZE
+        subset = self.plan.issues[first:first + ISSUE_PAGE_SIZE]
+        for item in self.issue_tree.get_children():
+            self.issue_tree.delete(item)
+        for issue in subset:
+            self.issue_tree.insert("", "end", values=("、".join(path.name for path in issue.files), issue.reason))
+        self.issue_page_label.configure(text=f"警告 {first + 1 if subset else 0}–{first + len(subset)} / {len(self.plan.issues)} 件")
+
+
+class ResultWindow:
+    def __init__(self, app: YoloRenamerApp, result: CopyResult) -> None:
+        self.app = app
+        self.result = result
+        self.window = tk.Toplevel(app.root)
+        self.window.title("処理結果")
+        self.window.geometry("900x650")
+        self.window.minsize(760, 520)
+        self.issue_page_number = 0
+        self._build()
+
+    def _build(self) -> None:
+        outer = ttk.Frame(self.window, padding=18)
+        outer.pack(fill="both", expand=True)
+        ttk.Label(outer, text="処理結果", style="Title.TLabel").pack(anchor="w")
+        stats = ttk.LabelFrame(outer, text="出力件数", padding=12)
+        stats.pack(fill="x", pady=(12, 10))
+        for label, value in (
+            ("画像", self.result.image_count), ("ラベル", self.result.label_count),
+            ("警告数", self.result.warning_count), ("スキップ", self.result.skipped_count),
+            ("エラー", self.result.error_count),
+        ):
+            ttk.Label(stats, text=f"{label}: {value}").pack(anchor="w", pady=1)
+        output = str(self.app.current_plan.output_dir) if self.app.current_plan else ""
+        ttk.Label(outer, text=f"出力先: {output}", wraplength=850).pack(anchor="w", pady=(0, 8))
+
+        ttk.Label(outer, text="警告・スキップ・エラーの詳細", style="Section.TLabel").pack(anchor="w")
+        issue_controls = ttk.Frame(outer)
+        issue_controls.pack(fill="x", pady=(4, 0))
+        self.issue_page_label = ttk.Label(issue_controls)
+        self.issue_page_label.pack(side="left")
+        ttk.Button(issue_controls, text="前へ", command=lambda: self._show_issue_page(self.issue_page_number - 1)).pack(side="right", padx=4)
+        ttk.Button(issue_controls, text="次へ", command=lambda: self._show_issue_page(self.issue_page_number + 1)).pack(side="right")
+        columns = ("files", "reason")
+        self.tree = ttk.Treeview(outer, columns=columns, show="headings", height=13)
+        self.tree.heading("files", text="対象ファイル")
+        self.tree.heading("reason", text="理由")
+        self.tree.column("files", width=350)
+        self.tree.column("reason", width=470)
+        scrollbar = ttk.Scrollbar(outer, orient="vertical", command=self.tree.yview)
+        self.tree.configure(yscrollcommand=scrollbar.set)
+        self.tree.pack(side="left", fill="both", expand=True, pady=(6, 8))
+        scrollbar.pack(side="right", fill="y", pady=(6, 8))
+        self._show_issue_page(0)
+        footer = ttk.Frame(outer)
+        footer.pack(fill="x", side="bottom", pady=(6, 0))
+        ttk.Button(footer, text="出力先をエクスプローラーで開く", command=self._open_output).pack(side="left")
+        ttk.Button(footer, text="閉じる", command=self.window.destroy).pack(side="right")
+
+    def _open_output(self) -> None:
+        if not self.app.current_plan:
+            return
+        try:
+            os.startfile(str(self.app.current_plan.output_dir))  # type: ignore[attr-defined]
+        except Exception as exc:
+            messagebox.showerror("フォルダを開けません", str(exc), parent=self.window)
+
+    def _show_issue_page(self, page: int) -> None:
+        pages = max(1, math.ceil(len(self.result.issues) / ISSUE_PAGE_SIZE))
+        self.issue_page_number = max(0, min(page, pages - 1))
+        first = self.issue_page_number * ISSUE_PAGE_SIZE
+        subset = self.result.issues[first:first + ISSUE_PAGE_SIZE]
+        for item in self.tree.get_children():
+            self.tree.delete(item)
+        for issue in subset:
+            self.tree.insert("", "end", values=("、".join(path.name for path in issue.files), issue.reason))
+        self.issue_page_label.configure(text=f"詳細 {first + 1 if subset else 0}–{first + len(subset)} / {len(self.result.issues)} 件")
+
+
+def main() -> None:
+    root = tk.Tk()
+    YoloRenamerApp(root)
+    root.mainloop()
+
+
+if __name__ == "__main__":
+    main()
+
