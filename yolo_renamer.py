@@ -160,33 +160,6 @@ def _is_within(child: Path, parent: Path) -> bool:
         return False
 
 
-def _scan_output_names(image_output: Path, label_output: Path, prefix: str) -> tuple[set[str], int]:
-    """Return used basenames and the highest existing sequence for this prefix."""
-    occupied_stems: set[str] = set()
-    highest_number = -1
-    numbered_stem = re.compile(rf"{re.escape(prefix)}_(\d+)", re.IGNORECASE)
-    for folder in (image_output, label_output):
-        if not folder.exists():
-            continue
-        if not folder.is_dir():
-            raise NotADirectoryError(f"フォルダではありません: {folder}")
-        try:
-            entries = list(folder.iterdir())
-        except OSError as exc:
-            raise OSError(f"既存の出力先を確認できません: {folder}\n{exc}") from exc
-        for entry in entries:
-            stem = entry.stem
-            occupied_stems.add(stem.casefold())
-            match = numbered_stem.fullmatch(stem)
-            if match:
-                try:
-                    highest_number = max(highest_number, int(match.group(1)))
-                except ValueError:
-                    # Extremely long numeric filenames still occupy their basename.
-                    continue
-    return occupied_stems, highest_number
-
-
 def build_plan(
     image_dir: Path,
     label_dir: Path,
@@ -205,7 +178,7 @@ def build_plan(
         raise ValueError(f"ラベルフォルダが見つかりません:\n{label_dir}")
     prefix = _validate_prefix(prefix)
     if start_number < 0:
-        raise ValueError("開始番号は0以上にしてください。")
+        raise ValueError("最初の番号は0以上にしてください。")
     if not (1 <= digits <= 12):
         raise ValueError("桁数は1から12の範囲にしてください。")
     if _is_within(output_dir, image_dir) or _is_within(output_dir, label_dir):
@@ -263,21 +236,11 @@ def build_plan(
 
     image_output = output_dir / "images"
     label_output = output_dir / "labels"
-    try:
-        occupied_stems, highest_number = _scan_output_names(image_output, label_output, prefix)
-    except OSError as exc:
-        plan.output_block_reason = str(exc)
-        occupied_stems, highest_number = set(), start_number - 1
-
-    next_number = max(start_number, highest_number + 1)
-    for image, label, boxes in accepted:
-        new_stem = f"{prefix}_{next_number:0{digits}d}"
-        while new_stem.casefold() in occupied_stems:
-            next_number += 1
-            new_stem = f"{prefix}_{next_number:0{digits}d}"
-        plan.pairs.append(PairPlan(image, label, new_stem, boxes))
-        occupied_stems.add(new_stem.casefold())
-        next_number += 1
+    if image_output.exists() or label_output.exists():
+        plan.output_block_reason = "出力先にimagesまたはlabelsがすでに存在します。既存データを保護するため処理できません。"
+    for offset, (image, label, boxes) in enumerate(accepted):
+        sequence = start_number + offset
+        plan.pairs.append(PairPlan(image, label, f"{prefix}_{sequence:0{digits}d}", boxes))
     return plan
 
 
@@ -310,19 +273,11 @@ def execute_plan(plan: ProcessingPlan, progress: Callable[[int, int, str], None]
     created_dirs: list[Path] = []
     try:
         plan.output_dir.mkdir(parents=True, exist_ok=True)
+        # Create both destination folders exclusively to guard against files
+        # appearing after the review screen was built.
         for folder in (image_output, label_output):
-            try:
-                folder.mkdir(exist_ok=False)
-                created_dirs.append(folder)
-            except FileExistsError:
-                if not folder.is_dir():
-                    raise NotADirectoryError(f"フォルダではありません: {folder}")
-        occupied_stems, _ = _scan_output_names(image_output, label_output, plan.prefix)
-        planned_stems = {pair.new_stem.casefold() for pair in plan.pairs}
-        raced_names = planned_stems & occupied_stems
-        if raced_names:
-            names = "、".join(sorted(raced_names))
-            raise FileExistsError(f"確認後に同名の出力が追加されました。もう一度確認してください: {names}")
+            folder.mkdir(exist_ok=False)
+            created_dirs.append(folder)
     except Exception:
         for folder in reversed(created_dirs):
             try:
@@ -442,11 +397,11 @@ class YoloRenamerApp:
         naming.pack(fill="x", pady=(0, 14))
         ttk.Label(naming, text="接頭部分").grid(row=0, column=0, sticky="w")
         ttk.Entry(naming, textvariable=self.prefix, width=26).grid(row=0, column=1, sticky="w", padx=(10, 24))
-        ttk.Label(naming, text="開始番号").grid(row=0, column=2, sticky="w")
+        ttk.Label(naming, text="最初の番号").grid(row=0, column=2, sticky="w")
         ttk.Entry(naming, textvariable=self.start_number, width=9).grid(row=0, column=3, sticky="w", padx=(10, 24))
         ttk.Label(naming, text="桁数").grid(row=0, column=4, sticky="w")
         ttk.Entry(naming, textvariable=self.digits, width=7).grid(row=0, column=5, sticky="w", padx=(10, 0))
-        ttk.Label(naming, text="出力名の例: dataset_001.jpg と dataset_001.txt", style="Hint.TLabel").grid(row=1, column=1, columnspan=5, sticky="w", padx=10, pady=(8, 0))
+        ttk.Label(naming, text="例: 接頭部分=dataset、最初の番号=5、桁数=3 → dataset_005.jpg / dataset_005.txt", style="Hint.TLabel").grid(row=1, column=1, columnspan=5, sticky="w", padx=10, pady=(8, 0))
 
         actions = ttk.Frame(outer)
         actions.pack(fill="x", pady=(6, 0))
@@ -481,7 +436,7 @@ class YoloRenamerApp:
             start_number = int(self.start_number.get().strip())
             digits = int(self.digits.get().strip())
             if start_number < 0:
-                raise ValueError("開始番号は0以上にしてください。")
+                raise ValueError("最初の番号は0以上にしてください。")
             if not 1 <= digits <= 12:
                 raise ValueError("桁数は1から12の範囲にしてください。")
         except (ValueError, OSError) as exc:
@@ -575,7 +530,7 @@ class ReviewWindow:
         details.pack(fill="x", pady=(8, 10))
         summary = (
             f"画像: {self.plan.image_dir}\nラベル: {self.plan.label_dir}\n出力先: {self.plan.output_dir}\n"
-            f"接頭部分: {self.plan.prefix}　開始番号: {self.plan.start_number}　桁数: {self.plan.digits}\n"
+            f"接頭部分: {self.plan.prefix}　最初の番号: {self.plan.start_number}　桁数: {self.plan.digits}\n"
             f"正常なペア: {len(self.plan.pairs)}　警告対象ファイル: {self.plan.warning_file_count}　スキップ: {self.plan.skipped_file_count}"
         )
         ttk.Label(details, text=summary, justify="left", wraplength=1050).pack(anchor="w")
