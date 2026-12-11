@@ -99,47 +99,27 @@ class YoloRenamerTests(unittest.TestCase):
         self.add_pair("two")
         plan = self.plan(prefix="001", start=5, digits=4)
         self.assertEqual([pair.new_stem for pair in plan.pairs], ["001_0005", "001_0006"])
-
-    def test_existing_outputs_resume_after_highest_number_without_overwrite(self):
-        self.add_pair("new_image")
-        images_output = self.output / "images"
-        labels_output = self.output / "labels"
-        images_output.mkdir(parents=True)
-        labels_output.mkdir()
-        old_image = images_output / "sample_001.jpg"
-        old_label = labels_output / "sample_004.txt"
-        old_image.write_bytes(b"keep existing image bytes")
-        old_label.write_text("keep existing label", encoding="utf-8")
-
-        plan = self.plan(start=1)
-        self.assertEqual([pair.new_stem for pair in plan.pairs], ["sample_005"])
         result = execute_plan(plan, lambda *_: None)
+        self.assertEqual((result.image_count, result.label_count), (2, 2))
+        self.assertTrue((self.output / "images" / "001_0005.jpg").is_file())
+        self.assertTrue((self.output / "labels" / "001_0006.txt").is_file())
 
-        self.assertEqual((result.image_count, result.label_count), (1, 1))
-        self.assertEqual(old_image.read_bytes(), b"keep existing image bytes")
-        self.assertEqual(old_label.read_text(encoding="utf-8"), "keep existing label")
-        self.assertTrue((images_output / "sample_005.jpg").is_file())
-        self.assertTrue((labels_output / "sample_005.txt").is_file())
-
-    def test_one_existing_output_folder_is_reused_and_missing_folder_is_created(self):
-        self.add_pair("new_image")
+    def test_existing_output_images_or_labels_folder_stops_without_overwrite(self):
+        self.add_pair("ok")
         for existing_name in ("images", "labels"):
             with self.subTest(existing_name=existing_name):
                 output = self.root / f"出力_{existing_name}"
                 existing = output / existing_name
                 existing.mkdir(parents=True)
-                suffix = ".jpg" if existing_name == "images" else ".txt"
-                sentinel = existing / f"sample_002{suffix}"
-                sentinel.write_bytes(b"keep")
-
+                sentinel = existing / "keep.txt"
+                sentinel.write_text("keep", encoding="utf-8")
                 plan = build_plan(self.images, self.labels, output, "sample", 1, 3)
-                self.assertEqual([pair.new_stem for pair in plan.pairs], ["sample_003"])
-                result = execute_plan(plan, lambda *_: None)
-
-                self.assertEqual(result.error_count, 0)
-                self.assertEqual(sentinel.read_bytes(), b"keep")
-                self.assertTrue((output / "images").is_dir())
-                self.assertTrue((output / "labels").is_dir())
+                self.assertTrue(plan.output_block_reason)
+                with self.assertRaises(FileExistsError):
+                    execute_plan(plan, lambda *_: None)
+                self.assertEqual(sentinel.read_text(encoding="utf-8"), "keep")
+                other_name = "labels" if existing_name == "images" else "images"
+                self.assertFalse((output / other_name).exists())
 
     def test_output_subfolders_cannot_overlap_input_folders(self):
         source_root = self.root / "source_root"
