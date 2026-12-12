@@ -27,6 +27,7 @@ DEFAULT_SETTINGS = {
     "image_dir": "",
     "label_dir": "",
     "output_dir": "",
+    "image_only": "0",
     "prefix": "dataset",
     "start_number": "1",
     "digits": "3",
@@ -84,7 +85,7 @@ class FileIssue:
 @dataclass(frozen=True)
 class PairPlan:
     image: Path
-    label: Path
+    label: Path | None
     new_stem: str
     boxes: tuple[LabelBox, ...]
 
@@ -92,7 +93,7 @@ class PairPlan:
 @dataclass
 class ProcessingPlan:
     image_dir: Path
-    label_dir: Path
+    label_dir: Path | None
     output_dir: Path
     prefix: str
     start_number: int
@@ -204,7 +205,7 @@ def _is_within(child: Path, parent: Path) -> bool:
 
 def build_plan(
     image_dir: Path,
-    label_dir: Path,
+    label_dir: Path | None,
     output_dir: Path,
     prefix: str,
     start_number: int,
@@ -212,69 +213,80 @@ def build_plan(
 ) -> ProcessingPlan:
     """Scan inputs, pair by basename and validate labels before showing review."""
     image_dir = image_dir.expanduser().resolve()
-    label_dir = label_dir.expanduser().resolve()
+    if label_dir is not None:
+        label_dir = label_dir.expanduser().resolve()
     output_dir = output_dir.expanduser().resolve()
     if not image_dir.is_dir():
         raise ValueError(f"画像フォルダが見つかりません:\n{image_dir}")
-    if not label_dir.is_dir():
+    if label_dir is not None and not label_dir.is_dir():
         raise ValueError(f"ラベルフォルダが見つかりません:\n{label_dir}")
     prefix = _validate_prefix(prefix)
     if start_number < 0:
         raise ValueError("最初の番号は0以上にしてください。")
     if not (1 <= digits <= 12):
         raise ValueError("桁数は1から12の範囲にしてください。")
-    if _is_within(output_dir, image_dir) or _is_within(output_dir, label_dir):
+    source_dirs = (image_dir,) if label_dir is None else (image_dir, label_dir)
+    if any(_is_within(output_dir, source_dir) for source_dir in source_dirs):
         raise ValueError("出力先を画像フォルダまたはラベルフォルダの中に指定できません。")
     for output_subdir in (output_dir / "images", output_dir / "labels"):
         resolved_output_subdir = output_subdir.resolve()
-        for source_dir in (image_dir, label_dir):
+        for source_dir in source_dirs:
             if _is_within(resolved_output_subdir, source_dir) or _is_within(source_dir, resolved_output_subdir):
                 raise ValueError("出力先のimages/labelsフォルダが入力フォルダと重なっています。別の出力先を指定してください。")
 
     plan = ProcessingPlan(image_dir, label_dir, output_dir, prefix, start_number, digits)
     images = _sorted_files(image_dir, lambda path: path.suffix.casefold() in IMAGE_EXTENSIONS)
-    labels = _sorted_files(label_dir, lambda path: path.suffix.casefold() == ".txt")
+    labels = _sorted_files(label_dir, lambda path: path.suffix.casefold() == ".txt") if label_dir is not None else []
     plan.source_file_count = len(images) + len(labels)
 
-    image_groups: dict[str, list[Path]] = {}
-    label_groups: dict[str, list[Path]] = {}
-    for path in images:
-        image_groups.setdefault(path.stem.casefold(), []).append(path)
-    for path in labels:
-        label_groups.setdefault(path.stem.casefold(), []).append(path)
+    if label_dir is None:
+        accepted: list[tuple[Path, Path | None, tuple[LabelBox, ...]]] = []
+        for image in images:
+            try:
+                _check_image(image)
+            except ValueError as exc:
+                plan.issues.append(FileIssue((image,), str(exc)))
+                continue
+            accepted.append((image, None, ()))
+    else:
+        image_groups: dict[str, list[Path]] = {}
+        label_groups: dict[str, list[Path]] = {}
+        for path in images:
+            image_groups.setdefault(path.stem.casefold(), []).append(path)
+        for path in labels:
+            label_groups.setdefault(path.stem.casefold(), []).append(path)
 
-    consumed_label_keys: set[str] = set()
-    accepted: list[tuple[Path, Path, tuple[LabelBox, ...]]] = []
-    for key, group in image_groups.items():
-        image_label_group = label_groups.get(key, [])
-        if len(group) > 1:
-            affected = tuple(group + image_label_group)
-            plan.issues.append(FileIssue(affected, "同じbasenameの画像が複数あります。対応を特定できないため出力しません。"))
-            if image_label_group:
+        consumed_label_keys: set[str] = set()
+        accepted = []
+        for key, group in image_groups.items():
+            image_label_group = label_groups.get(key, [])
+            if len(group) > 1:
+                affected = tuple(group + image_label_group)
+                plan.issues.append(FileIssue(affected, "同じbasenameの画像が複数あります。対応を特定できないため出力しません。"))
+                if image_label_group:
+                    consumed_label_keys.add(key)
+                continue
+            image = group[0]
+            if not image_label_group:
+                plan.issues.append(FileIssue((image,), "対応するラベルファイルがありません。"))
+                continue
+            if len(image_label_group) > 1:
+                plan.issues.append(FileIssue(tuple([image] + image_label_group), "同じbasenameのラベルが複数あります。対応を特定できないため出力しません。"))
                 consumed_label_keys.add(key)
-            continue
-        image = group[0]
-        if not image_label_group:
-            plan.issues.append(FileIssue((image,), "対応するラベルファイルがありません。"))
-            continue
-        if len(image_label_group) > 1:
-            plan.issues.append(FileIssue(tuple([image] + image_label_group), "同じbasenameのラベルが複数あります。対応を特定できないため出力しません。"))
+                continue
+            label = image_label_group[0]
             consumed_label_keys.add(key)
-            continue
-        label = image_label_group[0]
-        consumed_label_keys.add(key)
-        try:
-            _check_image(image)
-            boxes = _parse_yolo_label(label)
-        except ValueError as exc:
-            plan.issues.append(FileIssue((image, label), str(exc)))
-            continue
-        accepted.append((image, label, boxes))
+            try:
+                _check_image(image)
+                boxes = _parse_yolo_label(label)
+            except ValueError as exc:
+                plan.issues.append(FileIssue((image, label), str(exc)))
+                continue
+            accepted.append((image, label, boxes))
 
-    for key, group in label_groups.items():
-        if key in consumed_label_keys:
-            continue
-        plan.issues.append(FileIssue(tuple(group), "対応する画像ファイルがありません。"))
+        for key, group in label_groups.items():
+            if key not in consumed_label_keys:
+                plan.issues.append(FileIssue(tuple(group), "対応する画像ファイルがありません。"))
 
     image_output = output_dir / "images"
     label_output = output_dir / "labels"
@@ -315,9 +327,9 @@ def execute_plan(plan: ProcessingPlan, progress: Callable[[int, int, str], None]
     created_dirs: list[Path] = []
     try:
         plan.output_dir.mkdir(parents=True, exist_ok=True)
-        # Create both destination folders exclusively to guard against files
-        # appearing after the review screen was built.
-        for folder in (image_output, label_output):
+        # Create only needed folders, exclusively, to guard against races.
+        output_folders = (image_output,) if plan.label_dir is None else (image_output, label_output)
+        for folder in output_folders:
             folder.mkdir(exist_ok=False)
             created_dirs.append(folder)
     except Exception:
@@ -331,15 +343,16 @@ def execute_plan(plan: ProcessingPlan, progress: Callable[[int, int, str], None]
     total = len(plan.pairs)
     for index, pair in enumerate(plan.pairs, start=1):
         image_destination = image_output / f"{pair.new_stem}{pair.image.suffix}"
-        label_destination = label_output / f"{pair.new_stem}.txt"
+        label_destination = label_output / f"{pair.new_stem}.txt" if pair.label is not None else None
         created: list[Path] = []
         try:
             _copy_exclusive(pair.image, image_destination)
             created.append(image_destination)
-            _copy_exclusive(pair.label, label_destination)
-            created.append(label_destination)
+            if pair.label is not None and label_destination is not None:
+                _copy_exclusive(pair.label, label_destination)
+                created.append(label_destination)
+                result.label_count += 1
             result.image_count += 1
-            result.label_count += 1
         except Exception as exc:
             for path in created:
                 try:
@@ -347,9 +360,10 @@ def execute_plan(plan: ProcessingPlan, progress: Callable[[int, int, str], None]
                 except OSError:
                     pass
             result.error_count += 1
-            result.skipped_count += 2
+            failed_files = (pair.image, pair.label) if pair.label is not None else (pair.image,)
+            result.skipped_count += len(failed_files)
             reason = f"コピーに失敗しました: {exc}"
-            result.issues.append(FileIssue((pair.image, pair.label), reason))
+            result.issues.append(FileIssue(failed_files, reason))
         progress(index, total, pair.image.name)
     return result
 
@@ -415,6 +429,7 @@ class YoloRenamerApp:
         self.image_dir = tk.StringVar(value=saved["image_dir"])
         self.label_dir = tk.StringVar(value=saved["label_dir"])
         self.output_dir = tk.StringVar(value=saved["output_dir"])
+        self.image_only = tk.BooleanVar(value=saved["image_only"] == "1")
         self.prefix = tk.StringVar(value=saved["prefix"])
         self.start_number = tk.StringVar(value=saved["start_number"])
         self.digits = tk.StringVar(value=saved["digits"])
@@ -425,6 +440,7 @@ class YoloRenamerApp:
         self.busy = False
         self.current_plan: ProcessingPlan | None = None
         self._build_main()
+        self._toggle_image_only(save=False)
         root.protocol("WM_DELETE_WINDOW", self._close)
 
     def _save_settings(self) -> None:
@@ -433,6 +449,7 @@ class YoloRenamerApp:
                 "image_dir": self.image_dir.get(),
                 "label_dir": self.label_dir.get(),
                 "output_dir": self.output_dir.get(),
+                "image_only": "1" if self.image_only.get() else "0",
                 "prefix": self.prefix.get(),
                 "start_number": self.start_number.get(),
                 "digits": self.digits.get(),
@@ -448,13 +465,19 @@ class YoloRenamerApp:
         outer = ttk.Frame(self.root, padding=(28, 22))
         outer.pack(fill="both", expand=True)
         ttk.Label(outer, text="YOLOデータセット リネームツール", style="Title.TLabel").pack(anchor="w")
-        ttk.Label(outer, text="画像とラベルの組を確認して、新しい名前で安全にコピーします。", style="Hint.TLabel").pack(anchor="w", pady=(4, 20))
+        ttk.Label(outer, text="画像とラベルの組を確認してコピーします。ラベルなしで画像だけの処理もできます。", style="Hint.TLabel").pack(anchor="w", pady=(4, 20))
 
         folders = ttk.LabelFrame(outer, text="1. フォルダを選択", padding=14)
         folders.pack(fill="x", pady=(0, 14))
         self._folder_row(folders, 0, "画像フォルダ", self.image_dir)
-        self._folder_row(folders, 1, "ラベルフォルダ", self.label_dir)
+        self.label_entry, self.label_browse_button = self._folder_row(folders, 1, "ラベルフォルダ", self.label_dir)
         self._folder_row(folders, 2, "出力先フォルダ", self.output_dir)
+        ttk.Checkbutton(
+            folders,
+            text="画像のみ（ラベルフォルダを使わない）",
+            variable=self.image_only,
+            command=self._toggle_image_only,
+        ).grid(row=3, column=1, sticky="w", padx=8, pady=(5, 0))
 
         naming = ttk.LabelFrame(outer, text="2. 新しいファイル名を設定", padding=14)
         naming.pack(fill="x", pady=(0, 14))
@@ -475,11 +498,21 @@ class YoloRenamerApp:
         ttk.Label(outer, textvariable=self.status, wraplength=820).pack(anchor="w")
         ttk.Label(outer, text="元ファイルは変更しません。確認画面で一覧とプレビューを確認してから実行します。", style="Hint.TLabel").pack(anchor="w", pady=(20, 0))
 
-    def _folder_row(self, parent: ttk.LabelFrame, row: int, title: str, variable: tk.StringVar) -> None:
+    def _folder_row(self, parent: ttk.LabelFrame, row: int, title: str, variable: tk.StringVar) -> tuple[ttk.Entry, ttk.Button]:
         ttk.Label(parent, text=title, width=15).grid(row=row, column=0, sticky="w", pady=5)
-        ttk.Entry(parent, textvariable=variable).grid(row=row, column=1, sticky="ew", padx=(8, 10), pady=5)
-        ttk.Button(parent, text="参照…", command=lambda: self._choose_folder(variable)).grid(row=row, column=2, pady=5)
+        entry = ttk.Entry(parent, textvariable=variable)
+        entry.grid(row=row, column=1, sticky="ew", padx=(8, 10), pady=5)
+        button = ttk.Button(parent, text="参照…", command=lambda: self._choose_folder(variable))
+        button.grid(row=row, column=2, pady=5)
         parent.columnconfigure(1, weight=1)
+        return entry, button
+
+    def _toggle_image_only(self, save: bool = True) -> None:
+        state = "disabled" if self.image_only.get() else "normal"
+        self.label_entry.configure(state=state)
+        self.label_browse_button.configure(state=state)
+        if save:
+            self._save_settings()
 
     def _choose_folder(self, variable: tk.StringVar) -> None:
         selected = filedialog.askdirectory(parent=self.root, title="フォルダを選択")
@@ -492,10 +525,12 @@ class YoloRenamerApp:
             return
         try:
             image_dir = Path(self.image_dir.get().strip())
-            label_dir = Path(self.label_dir.get().strip())
+            label_dir = None if self.image_only.get() else Path(self.label_dir.get().strip())
             output_dir = Path(self.output_dir.get().strip())
-            if not self.image_dir.get().strip() or not self.label_dir.get().strip() or not self.output_dir.get().strip():
-                raise ValueError("画像フォルダ、ラベルフォルダ、出力先フォルダをすべて指定してください。")
+            if not self.image_dir.get().strip() or not self.output_dir.get().strip():
+                raise ValueError("画像フォルダと出力先フォルダを指定してください。")
+            if label_dir is not None and not self.label_dir.get().strip():
+                raise ValueError("ラベルフォルダを指定するか、「画像のみ」を選択してください。")
             prefix = _validate_prefix(self.prefix.get())
             start_number = int(self.start_number.get().strip())
             digits = int(self.digits.get().strip())
@@ -600,10 +635,16 @@ class ReviewWindow:
         ttk.Label(outer, text="実行前の確認", style="Title.TLabel").pack(anchor="w")
         details = ttk.Frame(outer)
         details.pack(fill="x", pady=(8, 10))
+        label_summary = str(self.plan.label_dir) if self.plan.label_dir is not None else "なし（画像のみ）"
+        count_summary = (
+            f"正常なペア: {len(self.plan.pairs)}"
+            if self.plan.label_dir is not None
+            else f"正常に処理できる画像: {len(self.plan.pairs)}"
+        )
         summary = (
-            f"画像: {self.plan.image_dir}\nラベル: {self.plan.label_dir}\n出力先: {self.plan.output_dir}\n"
+            f"画像: {self.plan.image_dir}\nラベル: {label_summary}\n出力先: {self.plan.output_dir}\n"
             f"接頭部分: {self.plan.prefix}　最初の番号: {self.plan.start_number}　桁数: {self.plan.digits}\n"
-            f"正常なペア: {len(self.plan.pairs)}　警告対象ファイル: {self.plan.warning_file_count}　スキップ: {self.plan.skipped_file_count}"
+            f"{count_summary}　警告対象ファイル: {self.plan.warning_file_count}　スキップ: {self.plan.skipped_file_count}"
         )
         ttk.Label(details, text=summary, justify="left", wraplength=1050).pack(anchor="w")
         if self.plan.output_block_reason:
@@ -659,13 +700,19 @@ class ReviewWindow:
             self.tree.delete(item)
         for pair in subset:
             self.tree.insert("", "end", values=("画像", pair.image.name, f"{pair.new_stem}{pair.image.suffix}"))
-            self.tree.insert("", "end", values=("ラベル", pair.label.name, f"{pair.new_stem}.txt"))
-        self.table_page_label.configure(text=f"{first + 1 if subset else 0}–{first + len(subset)} / {len(self.plan.pairs)} ペア")
+            if pair.label is not None:
+                self.tree.insert("", "end", values=("ラベル", pair.label.name, f"{pair.new_stem}.txt"))
+        self.table_page_label.configure(text=f"{first + 1 if subset else 0}–{first + len(subset)} / {len(self.plan.pairs)} 件")
 
     def _build_preview(self) -> None:
         heading = ttk.Frame(self.preview_tab)
         heading.pack(fill="x", pady=(0, 8))
-        ttk.Label(heading, text="今回の対象からランダムに最大5枚を選び、ラベル位置を重ねて表示します。", style="Hint.TLabel").pack(side="left")
+        preview_hint = (
+            "今回の対象からランダムに最大5枚を表示します（画像のみモードでは矩形ラベルはありません）。"
+            if self.plan.label_dir is None
+            else "今回の対象からランダムに最大5枚を選び、ラベル位置を重ねて表示します。"
+        )
+        ttk.Label(heading, text=preview_hint, style="Hint.TLabel").pack(side="left")
         ttk.Button(heading, text="別の画像をランダム表示", command=self._refresh_previews).pack(side="right")
         self.preview_scroll = ScrollableFrame(self.preview_tab)
         self.preview_scroll.pack(fill="both", expand=True)
@@ -689,10 +736,13 @@ class ReviewWindow:
                 image_label = ttk.Label(card, image=photo, cursor="hand2")
                 image_label.grid(row=0, column=0, rowspan=3, sticky="nw", padx=(0, 12))
                 image_label.bind("<Button-1>", lambda _event, selected=pair: self._open_zoom(selected))
-                classes = ", ".join(str(box.class_id) for box in pair.boxes) if pair.boxes else "物体なし（空ラベル）"
                 ttk.Label(card, text=f"出力画像: {pair.new_stem}{pair.image.suffix}", wraplength=470).grid(row=0, column=1, sticky="nw")
-                ttk.Label(card, text=f"対応ラベル: {pair.new_stem}.txt", wraplength=470).grid(row=1, column=1, sticky="nw", pady=(4, 0))
-                ttk.Label(card, text=f"class_id: {classes}", wraplength=470).grid(row=2, column=1, sticky="nw", pady=(4, 0))
+                if pair.label is None:
+                    ttk.Label(card, text="ラベル: なし（画像のみ）", wraplength=470).grid(row=1, column=1, sticky="nw", pady=(4, 0))
+                else:
+                    classes = ", ".join(str(box.class_id) for box in pair.boxes) if pair.boxes else "物体なし（空ラベル）"
+                    ttk.Label(card, text=f"対応ラベル: {pair.new_stem}.txt", wraplength=470).grid(row=1, column=1, sticky="nw", pady=(4, 0))
+                    ttk.Label(card, text=f"class_id: {classes}", wraplength=470).grid(row=2, column=1, sticky="nw", pady=(4, 0))
                 card.columnconfigure(1, weight=1)
             except Exception as exc:
                 ttk.Label(card, text=f"プレビューを作成できません: {pair.image.name}\n{exc}", foreground="#b42318").pack(anchor="w")
@@ -707,7 +757,12 @@ class ReviewWindow:
             label = ttk.Label(zoom, image=photo)
             label.image = photo
             label.pack(fill="both", expand=True, padx=10, pady=10)
-            ttk.Label(zoom, text=f"{pair.new_stem}{pair.image.suffix}  |  class_id: " + (", ".join(str(box.class_id) for box in pair.boxes) if pair.boxes else "物体なし"), wraplength=950).pack(pady=(0, 10))
+            label_details = (
+                "画像のみ（ラベルなし）"
+                if pair.label is None
+                else "class_id: " + (", ".join(str(box.class_id) for box in pair.boxes) if pair.boxes else "物体なし")
+            )
+            ttk.Label(zoom, text=f"{pair.new_stem}{pair.image.suffix}  |  {label_details}", wraplength=950).pack(pady=(0, 10))
         except Exception as exc:
             messagebox.showerror("プレビューエラー", str(exc), parent=zoom)
 
