@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import json
 import os
 import queue
 import random
@@ -22,6 +23,47 @@ IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".bmp", ".webp"}
 PREVIEW_SIZE = (480, 300)
 TABLE_PAGE_SIZE = 100
 ISSUE_PAGE_SIZE = 100
+DEFAULT_SETTINGS = {
+    "image_dir": "",
+    "label_dir": "",
+    "output_dir": "",
+    "prefix": "dataset",
+    "start_number": "1",
+    "digits": "3",
+}
+
+
+def settings_file_path() -> Path:
+    """Use the Windows per-user local app data directory for saved preferences."""
+    app_data = os.environ.get("LOCALAPPDATA") or os.environ.get("APPDATA")
+    base = Path(app_data) if app_data else Path.cwd()
+    return base / "YOLO_rename" / "settings.json"
+
+
+def load_settings(path: Path | None = None) -> dict[str, str]:
+    settings = dict(DEFAULT_SETTINGS)
+    try:
+        raw = json.loads((path or settings_file_path()).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return settings
+    if not isinstance(raw, dict):
+        return settings
+    for key, default in DEFAULT_SETTINGS.items():
+        value = raw.get(key, default)
+        if isinstance(value, str):
+            settings[key] = value
+        elif isinstance(value, int) and not isinstance(value, bool):
+            settings[key] = str(value)
+    return settings
+
+
+def save_settings(values: dict[str, object], path: Path | None = None) -> None:
+    target = path or settings_file_path()
+    settings = {key: str(values.get(key, default)) for key, default in DEFAULT_SETTINGS.items()}
+    target.parent.mkdir(parents=True, exist_ok=True)
+    temporary = target.with_name(f".{target.name}.tmp")
+    temporary.write_text(json.dumps(settings, ensure_ascii=False, indent=2), encoding="utf-8")
+    temporary.replace(target)
 
 
 @dataclass(frozen=True)
@@ -369,17 +411,38 @@ class YoloRenamerApp:
         self.style.configure("Section.TLabel", font=("Yu Gothic UI", 11, "bold"))
         self.style.configure("Hint.TLabel", foreground="#586174")
 
-        self.image_dir = tk.StringVar()
-        self.label_dir = tk.StringVar()
-        self.output_dir = tk.StringVar()
-        self.prefix = tk.StringVar(value="dataset")
-        self.start_number = tk.StringVar(value="1")
-        self.digits = tk.StringVar(value="3")
-        self.status = tk.StringVar(value="画像・ラベル・出力先を選択してください。")
+        saved = load_settings()
+        self.image_dir = tk.StringVar(value=saved["image_dir"])
+        self.label_dir = tk.StringVar(value=saved["label_dir"])
+        self.output_dir = tk.StringVar(value=saved["output_dir"])
+        self.prefix = tk.StringVar(value=saved["prefix"])
+        self.start_number = tk.StringVar(value=saved["start_number"])
+        self.digits = tk.StringVar(value=saved["digits"])
+        has_saved_paths = any(saved[key] for key in ("image_dir", "label_dir", "output_dir"))
+        initial_status = "前回の設定を読み込みました。必要に応じて変更してください。" if has_saved_paths else "画像・ラベル・出力先フォルダを選択してください。"
+        self.status = tk.StringVar(value=initial_status)
         self.queue: queue.Queue[tuple[str, object]] = queue.Queue()
         self.busy = False
         self.current_plan: ProcessingPlan | None = None
         self._build_main()
+        root.protocol("WM_DELETE_WINDOW", self._close)
+
+    def _save_settings(self) -> None:
+        try:
+            save_settings({
+                "image_dir": self.image_dir.get(),
+                "label_dir": self.label_dir.get(),
+                "output_dir": self.output_dir.get(),
+                "prefix": self.prefix.get(),
+                "start_number": self.start_number.get(),
+                "digits": self.digits.get(),
+            })
+        except OSError as exc:
+            self.status.set(f"前回の設定を保存できませんでした: {exc}")
+
+    def _close(self) -> None:
+        self._save_settings()
+        self.root.destroy()
 
     def _build_main(self) -> None:
         outer = ttk.Frame(self.root, padding=(28, 22))
@@ -422,6 +485,7 @@ class YoloRenamerApp:
         selected = filedialog.askdirectory(parent=self.root, title="フォルダを選択")
         if selected:
             variable.set(selected)
+            self._save_settings()
 
     def begin_scan(self) -> None:
         if self.busy:
@@ -442,6 +506,7 @@ class YoloRenamerApp:
         except (ValueError, OSError) as exc:
             messagebox.showerror("入力を確認してください", str(exc), parent=self.root)
             return
+        self._save_settings()
         self._set_busy(True, "ファイルとラベルを確認しています…")
         def scan() -> None:
             try:
