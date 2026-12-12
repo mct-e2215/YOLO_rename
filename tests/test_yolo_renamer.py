@@ -5,7 +5,7 @@ from pathlib import Path
 
 from PIL import Image
 
-from yolo_renamer import _render_preview, build_plan, execute_plan
+from yolo_renamer import DEFAULT_SETTINGS, _render_preview, build_plan, execute_plan, load_settings, save_settings
 
 
 class YoloRenamerTests(unittest.TestCase):
@@ -50,6 +50,24 @@ class YoloRenamerTests(unittest.TestCase):
         self.assertEqual(plan.pairs[0].boxes, ())
         result = execute_plan(plan, lambda *_: None)
         self.assertEqual(result.error_count, 0)
+
+    def test_last_used_folders_and_naming_settings_are_saved_and_restored(self):
+        config = self.root / "設定" / "settings.json"
+        expected = {
+            "image_dir": str(self.images),
+            "label_dir": str(self.labels),
+            "output_dir": str(self.output),
+            "prefix": "日本語_dataset",
+            "start_number": "17",
+            "digits": "4",
+        }
+        save_settings(expected, config)
+        self.assertEqual(load_settings(config), expected)
+
+    def test_invalid_settings_file_falls_back_to_defaults(self):
+        config = self.root / "settings.json"
+        config.write_text("{ invalid json", encoding="utf-8")
+        self.assertEqual(load_settings(config), DEFAULT_SETTINGS)
 
     def test_missing_image_and_missing_label_are_reported_and_skipped(self):
         Image.new("RGB", (24, 18), color=(80, 140, 200)).save(self.images / "image_only.jpg")
