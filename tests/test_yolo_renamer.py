@@ -51,12 +51,27 @@ class YoloRenamerTests(unittest.TestCase):
         result = execute_plan(plan, lambda *_: None)
         self.assertEqual(result.error_count, 0)
 
+    def test_image_only_mode_outputs_images_without_label_files(self):
+        for name in ("image_a", "image_b"):
+            Image.new("RGB", (24, 18), color=(80, 140, 200)).save(self.images / f"{name}.png")
+        plan = build_plan(self.images, None, self.output, "photos", 7, 3)
+        self.assertIsNone(plan.label_dir)
+        self.assertEqual([pair.new_stem for pair in plan.pairs], ["photos_007", "photos_008"])
+        self.assertTrue(all(pair.label is None for pair in plan.pairs))
+
+        result = execute_plan(plan, lambda *_: None)
+        self.assertEqual((result.image_count, result.label_count, result.error_count), (2, 0, 0))
+        self.assertTrue((self.output / "images" / "photos_007.png").is_file())
+        self.assertTrue((self.output / "images" / "photos_008.png").is_file())
+        self.assertFalse((self.output / "labels").exists())
+
     def test_last_used_folders_and_naming_settings_are_saved_and_restored(self):
         config = self.root / "設定" / "settings.json"
         expected = {
             "image_dir": str(self.images),
             "label_dir": str(self.labels),
             "output_dir": str(self.output),
+            "image_only": "1",
             "prefix": "日本語_dataset",
             "start_number": "17",
             "digits": "4",
