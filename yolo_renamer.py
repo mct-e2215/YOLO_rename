@@ -27,6 +27,7 @@ DEFAULT_SETTINGS = {
     "image_dir": "",
     "label_dir": "",
     "output_dir": "",
+    "output_folder_name": "renamed_dataset",
     "image_only": "0",
     "prefix": "dataset",
     "start_number": "1",
@@ -95,6 +96,7 @@ class ProcessingPlan:
     image_dir: Path
     label_dir: Path | None
     output_dir: Path
+    output_folder_name: str
     prefix: str
     start_number: int
     digits: int
@@ -102,6 +104,10 @@ class ProcessingPlan:
     issues: list[FileIssue] = field(default_factory=list)
     source_file_count: int = 0
     output_block_reason: str = ""
+
+    @property
+    def dataset_dir(self) -> Path:
+        return self.output_dir / self.output_folder_name
 
     @property
     def warning_file_count(self) -> int:
@@ -195,6 +201,21 @@ def _validate_prefix(prefix: str) -> str:
     return prefix
 
 
+def _validate_folder_name(folder_name: str) -> str:
+    folder_name = folder_name.strip()
+    if not folder_name:
+        raise ValueError("作成するフォルダ名を入力してください。")
+    invalid = '<>:/\\|?*"'
+    if any(character in invalid or ord(character) < 32 for character in folder_name):
+        raise ValueError('フォルダ名には \\ / : * ? " < > | を使えません。')
+    if folder_name in {".", ".."} or folder_name.endswith((".", " ")):
+        raise ValueError("フォルダ名に「.」「..」や末尾のピリオド・空白は使えません。")
+    device_name = folder_name.split(".", 1)[0].upper()
+    if device_name in {"CON", "PRN", "AUX", "NUL"} or re.fullmatch(r"(?:COM|LPT)[1-9]", device_name):
+        raise ValueError("Windowsで予約されているフォルダ名は使えません。")
+    return folder_name
+
+
 def _is_within(child: Path, parent: Path) -> bool:
     try:
         child.relative_to(parent)
@@ -210,12 +231,15 @@ def build_plan(
     prefix: str,
     start_number: int,
     digits: int,
+    output_folder_name: str = "renamed_dataset",
 ) -> ProcessingPlan:
     """Scan inputs, pair by basename and validate labels before showing review."""
     image_dir = image_dir.expanduser().resolve()
     if label_dir is not None:
         label_dir = label_dir.expanduser().resolve()
     output_dir = output_dir.expanduser().resolve()
+    output_folder_name = _validate_folder_name(output_folder_name)
+    dataset_dir = output_dir / output_folder_name
     if not image_dir.is_dir():
         raise ValueError(f"画像フォルダが見つかりません:\n{image_dir}")
     if label_dir is not None and not label_dir.is_dir():
@@ -226,15 +250,10 @@ def build_plan(
     if not (1 <= digits <= 12):
         raise ValueError("桁数は1から12の範囲にしてください。")
     source_dirs = (image_dir,) if label_dir is None else (image_dir, label_dir)
-    if any(_is_within(output_dir, source_dir) for source_dir in source_dirs):
-        raise ValueError("出力先を画像フォルダまたはラベルフォルダの中に指定できません。")
-    for output_subdir in (output_dir / "images", output_dir / "labels"):
-        resolved_output_subdir = output_subdir.resolve()
-        for source_dir in source_dirs:
-            if _is_within(resolved_output_subdir, source_dir) or _is_within(source_dir, resolved_output_subdir):
-                raise ValueError("出力先のimages/labelsフォルダが入力フォルダと重なっています。別の出力先を指定してください。")
+    if any(_is_within(dataset_dir, source_dir) or _is_within(source_dir, dataset_dir) for source_dir in source_dirs):
+        raise ValueError("作成フォルダが画像フォルダまたはラベルフォルダと重なっています。別の出力先を指定してください。")
 
-    plan = ProcessingPlan(image_dir, label_dir, output_dir, prefix, start_number, digits)
+    plan = ProcessingPlan(image_dir, label_dir, output_dir, output_folder_name, prefix, start_number, digits)
     images = _sorted_files(image_dir, lambda path: path.suffix.casefold() in IMAGE_EXTENSIONS)
     labels = _sorted_files(label_dir, lambda path: path.suffix.casefold() == ".txt") if label_dir is not None else []
     plan.source_file_count = len(images) + len(labels)
@@ -288,10 +307,8 @@ def build_plan(
             if key not in consumed_label_keys:
                 plan.issues.append(FileIssue(tuple(group), "対応する画像ファイルがありません。"))
 
-    image_output = output_dir / "images"
-    label_output = output_dir / "labels"
-    if image_output.exists() or label_output.exists():
-        plan.output_block_reason = "出力先にimagesまたはlabelsがすでに存在します。既存データを保護するため処理できません。"
+    if dataset_dir.exists():
+        plan.output_block_reason = f"作成先フォルダがすでに存在します。既存データを保護するため処理できません:\n{dataset_dir}"
     for offset, (image, label, boxes) in enumerate(accepted):
         sequence = start_number + offset
         plan.pairs.append(PairPlan(image, label, f"{prefix}_{sequence:0{digits}d}", boxes))
@@ -322,11 +339,13 @@ def execute_plan(plan: ProcessingPlan, progress: Callable[[int, int, str], None]
     if plan.output_block_reason:
         raise FileExistsError(plan.output_block_reason)
 
-    image_output = plan.output_dir / "images"
-    label_output = plan.output_dir / "labels"
+    image_output = plan.dataset_dir / "images"
+    label_output = plan.dataset_dir / "labels"
     created_dirs: list[Path] = []
     try:
         plan.output_dir.mkdir(parents=True, exist_ok=True)
+        plan.dataset_dir.mkdir(exist_ok=False)
+        created_dirs.append(plan.dataset_dir)
         # Create only needed folders, exclusively, to guard against races.
         output_folders = (image_output,) if plan.label_dir is None else (image_output, label_output)
         for folder in output_folders:
@@ -429,6 +448,7 @@ class YoloRenamerApp:
         self.image_dir = tk.StringVar(value=saved["image_dir"])
         self.label_dir = tk.StringVar(value=saved["label_dir"])
         self.output_dir = tk.StringVar(value=saved["output_dir"])
+        self.output_folder_name = tk.StringVar(value=saved["output_folder_name"])
         self.image_only = tk.BooleanVar(value=saved["image_only"] == "1")
         self.prefix = tk.StringVar(value=saved["prefix"])
         self.start_number = tk.StringVar(value=saved["start_number"])
@@ -449,6 +469,7 @@ class YoloRenamerApp:
                 "image_dir": self.image_dir.get(),
                 "label_dir": self.label_dir.get(),
                 "output_dir": self.output_dir.get(),
+                "output_folder_name": self.output_folder_name.get(),
                 "image_only": "1" if self.image_only.get() else "0",
                 "prefix": self.prefix.get(),
                 "start_number": self.start_number.get(),
@@ -472,12 +493,15 @@ class YoloRenamerApp:
         self._folder_row(folders, 0, "画像フォルダ", self.image_dir)
         self.label_entry, self.label_browse_button = self._folder_row(folders, 1, "ラベルフォルダ", self.label_dir)
         self._folder_row(folders, 2, "出力先フォルダ", self.output_dir)
+        ttk.Label(folders, text="作成フォルダ名", width=15).grid(row=3, column=0, sticky="w", pady=5)
+        ttk.Entry(folders, textvariable=self.output_folder_name).grid(row=3, column=1, sticky="ew", padx=(8, 10), pady=5)
+        ttk.Label(folders, text="出力先の中に作成", style="Hint.TLabel").grid(row=3, column=2, sticky="w", pady=5)
         ttk.Checkbutton(
             folders,
             text="画像のみ（ラベルフォルダを使わない）",
             variable=self.image_only,
             command=self._toggle_image_only,
-        ).grid(row=3, column=1, sticky="w", padx=8, pady=(5, 0))
+        ).grid(row=4, column=1, sticky="w", padx=8, pady=(5, 0))
 
         naming = ttk.LabelFrame(outer, text="2. 新しいファイル名を設定", padding=14)
         naming.pack(fill="x", pady=(0, 14))
@@ -527,6 +551,7 @@ class YoloRenamerApp:
             image_dir = Path(self.image_dir.get().strip())
             label_dir = None if self.image_only.get() else Path(self.label_dir.get().strip())
             output_dir = Path(self.output_dir.get().strip())
+            output_folder_name = _validate_folder_name(self.output_folder_name.get())
             if not self.image_dir.get().strip() or not self.output_dir.get().strip():
                 raise ValueError("画像フォルダと出力先フォルダを指定してください。")
             if label_dir is not None and not self.label_dir.get().strip():
@@ -545,7 +570,10 @@ class YoloRenamerApp:
         self._set_busy(True, "ファイルとラベルを確認しています…")
         def scan() -> None:
             try:
-                plan = build_plan(image_dir, label_dir, output_dir, prefix, start_number, digits)
+                plan = build_plan(
+                    image_dir, label_dir, output_dir, prefix, start_number, digits,
+                    output_folder_name=output_folder_name,
+                )
                 self.queue.put(("scan_done", plan))
             except Exception as exc:
                 self.queue.put(("failure", ("スキャンに失敗しました", str(exc))))
@@ -642,7 +670,7 @@ class ReviewWindow:
             else f"正常に処理できる画像: {len(self.plan.pairs)}"
         )
         summary = (
-            f"画像: {self.plan.image_dir}\nラベル: {label_summary}\n出力先: {self.plan.output_dir}\n"
+            f"画像: {self.plan.image_dir}\nラベル: {label_summary}\n作成先: {self.plan.dataset_dir}\n"
             f"接頭部分: {self.plan.prefix}　最初の番号: {self.plan.start_number}　桁数: {self.plan.digits}\n"
             f"{count_summary}　警告対象ファイル: {self.plan.warning_file_count}　スキップ: {self.plan.skipped_file_count}"
         )
@@ -821,7 +849,7 @@ class ResultWindow:
             ("エラー", self.result.error_count),
         ):
             ttk.Label(stats, text=f"{label}: {value}").pack(anchor="w", pady=1)
-        output = str(self.app.current_plan.output_dir) if self.app.current_plan else ""
+        output = str(self.app.current_plan.dataset_dir) if self.app.current_plan else ""
         ttk.Label(outer, text=f"出力先: {output}", wraplength=850).pack(anchor="w", pady=(0, 8))
 
         ttk.Label(outer, text="警告・スキップ・エラーの詳細", style="Section.TLabel").pack(anchor="w")
@@ -851,7 +879,7 @@ class ResultWindow:
         if not self.app.current_plan:
             return
         try:
-            os.startfile(str(self.app.current_plan.output_dir))  # type: ignore[attr-defined]
+            os.startfile(str(self.app.current_plan.dataset_dir))  # type: ignore[attr-defined]
         except Exception as exc:
             messagebox.showerror("フォルダを開けません", str(exc), parent=self.window)
 
