@@ -28,8 +28,8 @@ class YoloRenamerTests(unittest.TestCase):
         label_path.write_text(label, encoding="utf-8")
         return image_path, label_path
 
-    def plan(self, prefix="sample", start=1, digits=3):
-        return build_plan(self.images, self.labels, self.output, prefix, start, digits)
+    def plan(self, prefix="sample", start=1, digits=3, folder_name="renamed_dataset"):
+        return build_plan(self.images, self.labels, self.output, prefix, start, digits, folder_name)
 
     def test_numeric_and_parenthesized_basenames_pair_and_keep_extensions(self):
         self.add_pair("001", "0 0.5 0.5 0.4 0.4\n", ".png")
@@ -38,10 +38,11 @@ class YoloRenamerTests(unittest.TestCase):
         self.assertEqual(len(plan.pairs), 2)
         result = execute_plan(plan, lambda *_: None)
         self.assertEqual((result.image_count, result.label_count), (2, 2))
-        self.assertTrue((self.output / "images" / "train_tomato_001.png").is_file())
-        self.assertTrue((self.output / "images" / "train_tomato_002.jpeg").is_file())
-        self.assertTrue((self.output / "labels" / "train_tomato_001.txt").is_file())
-        self.assertTrue((self.output / "labels" / "train_tomato_002.txt").is_file())
+        dataset = self.output / "renamed_dataset"
+        self.assertTrue((dataset / "images" / "train_tomato_001.png").is_file())
+        self.assertTrue((dataset / "images" / "train_tomato_002.jpeg").is_file())
+        self.assertTrue((dataset / "labels" / "train_tomato_001.txt").is_file())
+        self.assertTrue((dataset / "labels" / "train_tomato_002.txt").is_file())
 
     def test_japanese_paths_and_empty_label_are_valid(self):
         self.add_pair("画像25", "\n  \n")
@@ -61,9 +62,18 @@ class YoloRenamerTests(unittest.TestCase):
 
         result = execute_plan(plan, lambda *_: None)
         self.assertEqual((result.image_count, result.label_count, result.error_count), (2, 0, 0))
-        self.assertTrue((self.output / "images" / "photos_007.png").is_file())
-        self.assertTrue((self.output / "images" / "photos_008.png").is_file())
-        self.assertFalse((self.output / "labels").exists())
+        dataset = self.output / "renamed_dataset"
+        self.assertTrue((dataset / "images" / "photos_007.png").is_file())
+        self.assertTrue((dataset / "images" / "photos_008.png").is_file())
+        self.assertFalse((dataset / "labels").exists())
+
+    def test_custom_output_folder_name_contains_images_and_labels(self):
+        self.add_pair("one")
+        plan = self.plan(folder_name="tomato_reviewed")
+        self.assertEqual(plan.dataset_dir, self.output / "tomato_reviewed")
+        execute_plan(plan, lambda *_: None)
+        self.assertTrue((self.output / "tomato_reviewed" / "images" / "sample_001.jpg").is_file())
+        self.assertTrue((self.output / "tomato_reviewed" / "labels" / "sample_001.txt").is_file())
 
     def test_last_used_folders_and_naming_settings_are_saved_and_restored(self):
         config = self.root / "設定" / "settings.json"
@@ -71,6 +81,7 @@ class YoloRenamerTests(unittest.TestCase):
             "image_dir": str(self.images),
             "label_dir": str(self.labels),
             "output_dir": str(self.output),
+            "output_folder_name": "custom_export",
             "image_only": "1",
             "prefix": "日本語_dataset",
             "start_number": "17",
@@ -134,15 +145,17 @@ class YoloRenamerTests(unittest.TestCase):
         self.assertEqual([pair.new_stem for pair in plan.pairs], ["001_0005", "001_0006"])
         result = execute_plan(plan, lambda *_: None)
         self.assertEqual((result.image_count, result.label_count), (2, 2))
-        self.assertTrue((self.output / "images" / "001_0005.jpg").is_file())
-        self.assertTrue((self.output / "labels" / "001_0006.txt").is_file())
+        dataset = self.output / "renamed_dataset"
+        self.assertTrue((dataset / "images" / "001_0005.jpg").is_file())
+        self.assertTrue((dataset / "labels" / "001_0006.txt").is_file())
 
     def test_existing_output_images_or_labels_folder_stops_without_overwrite(self):
         self.add_pair("ok")
         for existing_name in ("images", "labels"):
             with self.subTest(existing_name=existing_name):
                 output = self.root / f"出力_{existing_name}"
-                existing = output / existing_name
+                dataset = output / "renamed_dataset"
+                existing = dataset / existing_name
                 existing.mkdir(parents=True)
                 sentinel = existing / "keep.txt"
                 sentinel.write_text("keep", encoding="utf-8")
@@ -152,7 +165,7 @@ class YoloRenamerTests(unittest.TestCase):
                     execute_plan(plan, lambda *_: None)
                 self.assertEqual(sentinel.read_text(encoding="utf-8"), "keep")
                 other_name = "labels" if existing_name == "images" else "images"
-                self.assertFalse((output / other_name).exists())
+                self.assertFalse((dataset / other_name).exists())
 
     def test_output_subfolders_cannot_overlap_input_folders(self):
         source_root = self.root / "source_root"
@@ -163,7 +176,7 @@ class YoloRenamerTests(unittest.TestCase):
         Image.new("RGB", (12, 12)).save(nested_images / "same.jpg")
         (nested_labels / "same.txt").write_text("", encoding="utf-8")
         with self.assertRaisesRegex(ValueError, "重なっています"):
-            build_plan(nested_images, nested_labels, source_root, "sample", 1, 3)
+            build_plan(nested_images, nested_labels, nested_images, "sample", 1, 3)
 
     def test_copy_does_not_modify_source_files_and_keeps_image_bytes(self):
         image, label = self.add_pair("source", "0 0.5 0.5 0.4 0.4\n")
@@ -171,7 +184,7 @@ class YoloRenamerTests(unittest.TestCase):
         label_before = hashlib.sha256(label.read_bytes()).digest()
         plan = self.plan()
         execute_plan(plan, lambda *_: None)
-        self.assertEqual(image.read_bytes(), (self.output / "images" / "sample_001.jpg").read_bytes())
+        self.assertEqual(image.read_bytes(), (self.output / "renamed_dataset" / "images" / "sample_001.jpg").read_bytes())
         self.assertEqual(image_before, hashlib.sha256(image.read_bytes()).digest())
         self.assertEqual(label_before, hashlib.sha256(label.read_bytes()).digest())
 
